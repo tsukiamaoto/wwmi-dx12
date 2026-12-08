@@ -3,6 +3,7 @@
 #include "../mods/ib_hash.h"
 #include "../mods/wwmi_runtime.h" // WwmiReadFile -- BufCopy.cso handed to the port
 #include "../instrumentation/tex_timing.h"
+#include "../instrumentation/ab_test.h"
 #include "../instrumentation/removal_pin.h"
 #include "../instrumentation/sk_ring.h"
 #include "../mods/character_recognition.h"
@@ -32,8 +33,11 @@
 #include "../migoto/port_api.h"
 #include "../mods/skeleton_dump.h"
 #include "../instrumentation/profiler.h"
+#include "../instrumentation/perf_monitor.h"
 #include "../mods/buffer_relocation.h"
 #include "../mods/mod_set.h"
+#include <share.h>
+#include <thread>
 
 using namespace reshade::api;
 
@@ -287,6 +291,9 @@ void EngineFrame::InstallKeyGate()
         if (md < 0) return true; // unknown ns: fire, never swallow silently
         return Mods().OnScreen(md);
     });
+    PortApi::SetAfterConstants([] {
+        if (PortApi::GetVarNs(L"WWMIv1", L"first_run", 0.f) != 0.f) PortApi::SetVarNs(L"WWMIv1", L"first_run", 0.f);
+    });
 }
 
 void EngineFrame::BeginList(Frame& f)
@@ -328,6 +335,40 @@ void EngineFrame::DebugHotkeys(bool focused)
             TexTiming::Arm(60.0);
     }
     s_np4 = np4;
+    static bool s_np5 = false;
+    static ULONGLONG s_trace_check_at = 0;
+    constexpr ULONGLONG kTraceStartMs = 10000;
+    const bool np5 = focused && (GetAsyncKeyState(VK_NUMPAD5) & 0x8000) != 0;
+    if (np5 && !s_np5 && g_addon.capture_mode) {
+        if (!g_perf.ReportRunning()) g_perf.RequestReportWithProfiler();
+        static unsigned s_perf_mark = 0;
+        SYSTEMTIME st;
+        GetLocalTime(&st);
+        if (FILE* f = g_addon.data_dir.empty()
+                          ? nullptr
+                          : _wfsopen((g_addon.data_dir + L"\\perf_marks.txt").c_str(), L"ab", _SH_DENYNO)) {
+            fprintf(f, "%04u-%02u-%02u %02u:%02u:%02u.%03u\t#%u\tframe=%u\r\n", st.wYear, st.wMonth, st.wDay, st.wHour,
+                st.wMinute, st.wSecond, st.wMilliseconds, ++s_perf_mark, g_frame_id);
+            fclose(f);
+            MessageBeep(MB_ICONASTERISK);
+        }
+        logger::write("USER-MARK frame=%u (Numpad 5: perf mark #%u, 10 s in-game report)", g_frame_id, s_perf_mark);
+        s_trace_check_at = GetTickCount64() + kTraceStartMs;
+    }
+    s_np5 = np5;
+    if (s_trace_check_at) {
+        if (HotPath::Tracing()) {
+            s_trace_check_at = 0;
+        } else if (GetTickCount64() >= s_trace_check_at) {
+            s_trace_check_at = 0;
+            logger::write("WPR-MISSING frame=%u: no trace session is recording the addon's hot-path events %llu s "
+                          "after Numpad 5 -- the in-game report is taken, the WPR trace is not",
+                g_frame_id, (unsigned long long)(kTraceStartMs / 1000));
+            std::thread([] {
+                for (int i = 0; i < 3; ++i) Beep(330, 220);
+            }).detach();
+        }
+    }
     const bool np0 = focused && (GetAsyncKeyState(VK_NUMPAD0) & 0x8000) != 0;
     const bool np1 = focused && (GetAsyncKeyState(VK_NUMPAD1) & 0x8000) != 0;
     const bool np2 = focused && (GetAsyncKeyState(VK_NUMPAD2) & 0x8000) != 0;
@@ -335,7 +376,8 @@ void EngineFrame::DebugHotkeys(bool focused)
     if (np0 && !s_np0) {
         g_addon.capture_mode = !g_addon.capture_mode;
         logger::write("CAPTURE MODE %s (Numpad 0) -- Numpad 1 = shapekey ring, 2 = G2 char dump, 3 = D10 draw log + "
-                      "TEXFLIP, 4 = texture load timing (start/stop, 60 s max); each also writes a USER-MARK",
+                      "TEXFLIP, 4 = texture load timing (start/stop, 60 s max), 5 = perf mark + 10 s report; each also "
+                      "writes a USER-MARK",
             g_addon.capture_mode ? "ON" : "OFF");
     }
     // The overlay's G2 / D10 from the keyboard, for moments the overlay cannot be opened (an ult, a cutscene).
@@ -562,8 +604,9 @@ void EngineFrame::Tick(command_queue* queue, swapchain* sc, bool bind_back_buffe
         g_watchdogs.StallTick(f.focused);
         TexTiming::Tick(); // the heartbeat the stall watchdog watches (watchdogs.cpp)
         DebugHotkeys(f.focused);
-        // WWMI's first-run guide is dismissed with F10, which is gated off: never let it open.
-        if (PortApi::GetVarNs(L"WWMIv1", L"first_run", 0.f) != 0.f) PortApi::SetVarNs(L"WWMIv1", L"first_run", 0.f);
+#ifdef WWMI_DEBUG
+        AbTest::OnFrame(g_perf.ReportRunning());
+#endif
         PresentPasses(f, cp);
         ID3D12CommandQueue* const dump_q =
             (g_present_toggles.on_game_queue && GameDrawQueue()) ? GameDrawQueue() : (ID3D12CommandQueue*)queue->get_native();

@@ -21,6 +21,7 @@
 #include "../addon/addon.h"
 #include "../core/dxgi_bc.h"
 #include "../core/log.h"
+#include "tex_dangling.h"
 #include <atomic>
 
 using namespace reshade::api;
@@ -30,6 +31,10 @@ void TexOnDestroyed(uint64_t res)
     if (g_mod_textures.ForgetOnDestroy(reinterpret_cast<ID3D12Resource*>(res)) && g_debug)
         logger::write("TEXSTORE: resource %p destroyed while still in store -- dropped synchronously",
             reinterpret_cast<void*>(res));
+#ifdef WWMI_DEBUG
+    TexInfo ti{};
+    if (g_tex_identity.DimsOf(res, &ti)) g_tex_dangling.Gone(reinterpret_cast<ID3D12Resource*>(res), false);
+#endif
     g_tex_identity.Forget(res);
     g_tex_mip_identity.Forget(res);
     g_tex_place.ForgetMissed(res);
@@ -167,15 +172,15 @@ bool on_copy_texture_region(command_list* cl, resource source, uint32_t src_sub,
 
 bool on_copy_resource(command_list* cl, resource source, resource dest)
 {
-    if (g_addon.disabled) return false;
     if (dest.handle) {
         auto* d = reinterpret_cast<ID3D12Resource*>(dest.handle);
         if (const uint64_t va = d->GetGPUVirtualAddress()) {
             IbHash::ForgetRange(va, d->GetDesc().Width);
             return false;
         }
-        if (source.handle) g_tex_dhash.CopyAll(source.handle, dest.handle);
     }
+    if (g_addon.disabled) return false;
+    if (dest.handle && source.handle) g_tex_dhash.CopyAll(source.handle, dest.handle);
     if (g_tex_rules.Ready() && source.handle && dest.handle) { // lineage for whole-resource copies too
         ModSetScope set_scope(cl);
         auto* d = reinterpret_cast<ID3D12Resource*>(dest.handle);

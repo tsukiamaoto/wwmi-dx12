@@ -26,6 +26,7 @@ struct GeoMod {
     bool geom_enabled = true; // enable-gate vars sampled after [Present]'s post pass; what GeomEnabled answers
     bool buffers_loaded = false; // .buf mesh/shapekey resources adopted on first appearance instead of all 80+ mods at boot
     bool on_screen_prev = false; // det_at_keys > 0 on the previous frame (for instant frame-0 texture pre-enqueue)
+    bool reads_ps_cb = false; // a line of its inis reads ps-cbN (`= ref ps-cb4`): A4 pushes the decensored copy
     // this unit's share of the heartbeat's sect= / skip= / replaced=
     FrameCounter sect_runs;
     FrameCounter skip_orig;

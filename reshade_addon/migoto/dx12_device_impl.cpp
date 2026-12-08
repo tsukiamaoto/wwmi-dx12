@@ -56,7 +56,7 @@ ID3D12Resource* CreateBufferDx12(UINT64 bytes, bool allow_uav, D3D12_RESOURCE_ST
     state = upload ? D3D12_RESOURCE_STATE_GENERIC_READ : D3D12_RESOURCE_STATE_COMMON;
 
     ID3D12Resource* res = nullptr;
-    if (FAILED(CreateD3D12Buffer(b.device, heap, width, state, &res, flags))) return nullptr;
+    if (FAILED(CreateD3D12Buffer(b.device, heap, width, state, &res, flags, VramKind::ModBuffer))) return nullptr;
     DevName(res, L"wwmi mod buffer");
     if (!upload) OwnBuffer(res);
     return res;

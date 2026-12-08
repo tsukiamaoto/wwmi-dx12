@@ -10,7 +10,8 @@
 #include "../instrumentation/tex_timing.h"
 #include "dx12_wrap.h"
 #include "dx12_context.h"
-#include "port_toggles.h" // g_blend_write_all_rt, g_inherit_game_viewport, g_uav_barrier
+#include "port_toggles.h" // g_blend_write_all_rt, g_inherit_game_viewport, g_uav_barrier, g_upload_footprint_cache
+#include "../core/ab_meter.h"
 #include "command_observer.h"
 #include "../core/gpu_progress.h"
 #include "../core/log.h"
@@ -932,6 +933,7 @@ bool GrowCbSnapshots(ID3D12Device* dev)
     hd.Flags = D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS;
     ID3D12Heap* heap = nullptr;
     if (FAILED(dev->CreateHeap(&hd, IID_PPV_ARGS(&heap))) || !heap) return false;
+    VramLedger::Track(heap, VramKind::ConstantCopy);
     g_cb_snap_heaps.push_back(heap);
     const size_t before = g_cb_snaps.size();
     for (UINT64 i = 0; i < kCbSnapshotsPerHeap; ++i) {
@@ -956,8 +958,11 @@ void OwnBuffer(ID3D12Resource* res)
 void OwnTexture(ID3D12Resource* res)
 {
     if (!res) return;
-    std::lock_guard<std::mutex> l(g_list_buf_mtx);
-    g_owned_texs.insert(res);
+    {
+        std::lock_guard<std::mutex> l(g_list_buf_mtx);
+        g_owned_texs.insert(res);
+    }
+    VramLedger::Track(res, VramKind::ModTexture);
 }
 
 void DisownBuffer(ID3D12Resource* res)
@@ -1285,6 +1290,24 @@ void RecordUploadAndRetire(ID3D12GraphicsCommandList* cl, PendingUpload& u)
     }
     for (ID3D12Resource* r : dead) r->Release();
     if (u.dst) u.dst->Release();
+}
+
+const UploadFootprint* CachedFootprint(ID3D12Device* dev, WrapResource* wr)
+{
+    UploadFootprint& fp = wr->upload_fp;
+    std::call_once(fp.once, [&] {
+        const D3D12_RESOURCE_DESC rd = wr->dx12->GetDesc();
+        dev->GetCopyableFootprints(&rd, 0, 1, 0, &fp.layout, &fp.rows, &fp.row_bytes, &fp.total);
+        D3D12_PLACED_SUBRESOURCE_FOOTPRINT shifted{};
+        UINT shifted_rows = 0;
+        UINT64 shifted_row_bytes = 0;
+        UINT64 shifted_total = 0;
+        dev->GetCopyableFootprints(&rd, 0, 1, kRingAlign, &shifted, &shifted_rows, &shifted_row_bytes, &shifted_total);
+        fp.ok = fp.total != UINT64_MAX && shifted.Offset == fp.layout.Offset + kRingAlign &&
+            memcmp(&shifted.Footprint, &fp.layout.Footprint, sizeof(shifted.Footprint)) == 0 &&
+            shifted_rows == fp.rows && shifted_row_bytes == fp.row_bytes && shifted_total == fp.total;
+    });
+    return fp.ok ? &fp : nullptr;
 }
 
 } // namespace
@@ -1690,13 +1713,24 @@ void QueueTextureUpload(ID3D11Resource* dst, const D3D11_SUBRESOURCE_DATA* data,
     const Dx12Bridge& b = GetDx12Bridge();
     if (!b.device) return;
     PROF(PL_UploadQueue);
+    const AbMeter::Scope ab(AbMeter::kTextureUpload);
 
-    const D3D12_RESOURCE_DESC rd = wr->dx12->GetDesc();
     std::vector<D3D12_PLACED_SUBRESOURCE_FOOTPRINT> layouts(subresources);
     std::vector<UINT> rows(subresources);
     std::vector<UINT64> row_bytes(subresources);
     UINT64 total = 0;
-    b.device->GetCopyableFootprints(&rd, 0, subresources, 0, layouts.data(), rows.data(), row_bytes.data(), &total);
+    const UploadFootprint* const fp =
+        subresources == 1 && g_upload_footprint_cache ? CachedFootprint(b.device, wr) : nullptr;
+    D3D12_RESOURCE_DESC rd{};
+    if (fp) {
+        layouts[0] = fp->layout;
+        rows[0] = fp->rows;
+        row_bytes[0] = fp->row_bytes;
+        total = fp->total;
+    } else {
+        rd = wr->dx12->GetDesc();
+        b.device->GetCopyableFootprints(&rd, 0, subresources, 0, layouts.data(), rows.data(), row_bytes.data(), &total);
+    }
 
     const bool for_redraw = g_present_redraw;
     if (subresources == 1 && data[0].pSysMem) {
@@ -1724,8 +1758,11 @@ void QueueTextureUpload(ID3D11Resource* dst, const D3D11_SUBRESOURCE_DATA* data,
         ring = RingAlloc(total, &off);
     }
     if (ring) {
-        b.device->GetCopyableFootprints(
-            &rd, 0, subresources, off, layouts.data(), rows.data(), row_bytes.data(), &total);
+        if (fp)
+            layouts[0].Offset += off;
+        else
+            b.device->GetCopyableFootprints(
+                &rd, 0, subresources, off, layouts.data(), rows.data(), row_bytes.data(), &total);
         staging = Ring().res;
         base = Ring().mapped; // absolute offsets: base is the ring's start
     } else {
